@@ -1,6 +1,7 @@
 package dev.shalaga44.services
 
 import dev.shalaga44.models.Confession
+import dev.shalaga44.models.ReviewStatus
 import dev.shalaga44.storage.tables.ConfessionsTable
 import dev.shalaga44.storage.tables.GuildSettingsTable
 import org.jetbrains.exposed.sql.*
@@ -15,7 +16,9 @@ class ConfessionService {
         content: String,
         imageUrl: String?,
         parentConfessionId: Int? = null,
-        messageId: Long
+        messageId: Long,
+        spoilerImage: Boolean = true,
+        hideCodename: Boolean = true
     ): Confession {
         return transaction {
             val currentCounter =
@@ -30,10 +33,23 @@ class ConfessionService {
                         "Guild is not configured. Run /config channel first."
                     )
 
+            val highestNumber =
+                ConfessionsTable
+                    .select(ConfessionsTable.publicConfessionId.max())
+                    .where {
+                        ConfessionsTable.guildId eq guildId
+                    }
+                    .firstOrNull()
+                    ?.get(ConfessionsTable.publicConfessionId.max())
+                    ?: 0
+
+            val number =
+                maxOf(currentCounter, highestNumber + 1)
+
             GuildSettingsTable.update({
                 GuildSettingsTable.id eq guildId
             }) {
-                it[nextConfessionId] = currentCounter + 1
+                it[nextConfessionId] = number + 1
             }
 
             val createdAt = System.currentTimeMillis()
@@ -47,7 +63,7 @@ class ConfessionService {
 
             ConfessionsTable.insert {
                 it[ConfessionsTable.guildId] = guildId
-                it[publicConfessionId] = currentCounter
+                it[publicConfessionId] = number
                 it[ConfessionsTable.channelId] = channelId
                 it[ConfessionsTable.authorId] = authorId
                 it[ConfessionsTable.content] = content
@@ -55,11 +71,13 @@ class ConfessionService {
                 it[ConfessionsTable.parentConfessionId] = parentConfessionId
                 it[ConfessionsTable.messageId] = persistedMessageId
                 it[ConfessionsTable.createdAt] = createdAt
+                it[ConfessionsTable.spoilerImage] = spoilerImage
+                it[ConfessionsTable.hideCodename] = hideCodename
             }
 
             getConfession(
                 guildId = guildId,
-                publicConfessionId = currentCounter
+                publicConfessionId = number
             )
                 ?: error("Failed to create confession")
         }
@@ -111,6 +129,53 @@ class ConfessionService {
         }
     }
 
+    fun markPendingReview(
+        confessionId: Int,
+        channelId: Long,
+        messageId: Long
+    ) {
+        transaction {
+            ConfessionsTable.update({
+                ConfessionsTable.id eq confessionId
+            }) {
+                it[reviewStatus] = ReviewStatus.PENDING
+                it[reviewChannelId] = channelId
+                it[reviewMessageId] = messageId
+            }
+        }
+    }
+
+    fun setReviewStatus(
+        confessionId: Int,
+        status: ReviewStatus
+    ) {
+        transaction {
+            ConfessionsTable.update({
+                ConfessionsTable.id eq confessionId
+            }) {
+                it[reviewStatus] = status
+            }
+        }
+    }
+
+    fun getPendingReviews(
+        guildId: Long,
+        createdBefore: Long
+    ): List<Confession> {
+        return transaction {
+            ConfessionsTable
+                .selectAll()
+                .where {
+                    (ConfessionsTable.guildId eq guildId) and
+                        (ConfessionsTable.reviewStatus eq ReviewStatus.PENDING) and
+                        (ConfessionsTable.createdAt less createdBefore)
+                }
+                .map {
+                    it.toConfession()
+                }
+        }
+    }
+
     fun updateMessageId(
         confessionId: Int,
         messageId: Long
@@ -148,7 +213,12 @@ class ConfessionService {
             parentConfessionId = this[ConfessionsTable.parentConfessionId],
             messageId = this[ConfessionsTable.messageId],
             createdAt = this[ConfessionsTable.createdAt],
-            deleted = this[ConfessionsTable.deleted]
+            deleted = this[ConfessionsTable.deleted],
+            spoilerImage = this[ConfessionsTable.spoilerImage],
+            hideCodename = this[ConfessionsTable.hideCodename],
+            reviewStatus = this[ConfessionsTable.reviewStatus],
+            reviewChannelId = this[ConfessionsTable.reviewChannelId],
+            reviewMessageId = this[ConfessionsTable.reviewMessageId]
         )
     }
 }

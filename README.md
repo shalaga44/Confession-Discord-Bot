@@ -53,7 +53,7 @@ Optional moderator approval flow:
 
 ### Image Attachments
 
-Supports remote image URLs and Discord attachments.
+Upload an image with the `/confess` command or in the confession and reply forms.
 
 Supported formats:
 
@@ -62,7 +62,17 @@ Supported formats:
 - WEBP
 - GIF
 
-Images are uploaded as Discord spoiler attachments.
+Images are uploaded as Discord spoiler attachments by default.
+
+The confession and reply forms have two ticked boxes under "Options":
+
+- **Hide content** blurs the image until it is clicked. The text stays readable.
+- **Hide codename** keeps your emoji codename off the published post. Untick it to show
+  "Submitted By" under your message. The first emoji of the codename comes from your Discord ID
+  and stays when you rename. The others follow the name the server shows for you.
+
+Moderators see the codename on review cards either way. `/confess`, `/reply` and direct
+messages have no boxes and use the ticked defaults.
 
 ### Moderator Role System
 
@@ -136,6 +146,16 @@ Options:
 
 - `message`
 - `image`
+- `channel` (optional): one of the configured confession channels. Leave it empty to post in the channel you are typing in, if it takes confessions, and in the default channel otherwise.
+
+In a direct message to the bot, `/confess` asks which server to post in, then which channel
+if that server has several. Only servers you are a member of, and channels you can view,
+are listed. Members who are timed out or still in membership screening are not offered that server.
+
+The "Submit a Confession!" form has a channel dropdown and an image upload.
+Images must be PNG, JPEG, WEBP or GIF.
+
+The other commands only work inside a server.
 
 Example:
 
@@ -181,7 +201,22 @@ Available sections:
 
 #### `/config channel`
 
-Configure confession destination channel.
+Set the current channel as the default confession channel.
+
+#### `/config addchannel`
+
+Add the current channel as an extra confession channel. Set the default channel first.
+
+#### `/config removechannel`
+
+Remove an extra confession channel. Without the `channel` option it removes the current one.
+
+#### `/config listchannels`
+
+List the default and extra confession channels.
+
+Any member can post to any configured confession channel, even one they cannot see.
+The "Submit a Confession!" button posts to the channel it is pressed in.
 
 #### `/config logging`
 
@@ -236,6 +271,11 @@ When review mode is enabled:
 4. Moderator approves or rejects
 5. Approved confession gets published
 6. Rejected confession sends DM notification
+
+A confession or reply that nobody reviews within 30 days is rejected: the review card shows
+the bot as reviewer with the reason "Message expired", and the author is told the same.
+There is no scheduled job: each new submission to a server checks the database in the
+background for that server's old pending submissions.
 
 ## Database
 

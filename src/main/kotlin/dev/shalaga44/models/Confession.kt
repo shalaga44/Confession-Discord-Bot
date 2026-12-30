@@ -11,5 +11,13 @@ data class Confession(
     val parentConfessionId: Int?,
     val messageId: Long,
     val createdAt: Long,
-    val deleted: Boolean
-)
+    val deleted: Boolean,
+    val spoilerImage: Boolean = true,
+    val hideCodename: Boolean = true,
+    val reviewStatus: ReviewStatus? = null,
+    val reviewChannelId: Long? = null,
+    val reviewMessageId: Long? = null
+) {
+    val awaitsReview: Boolean
+        get() = reviewStatus == ReviewStatus.PENDING || (reviewStatus == null && messageId <= 0)
+}

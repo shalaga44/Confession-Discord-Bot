@@ -34,7 +34,7 @@ private val identityEmojiPool = listOf(
     "🐶", "🐺", "🦊", "🐱", "🦁", "🐯", "🐴", "🦄",
     "🐮", "🐷", "🐗", "🐭", "🐹", "🐰", "🐻", "🐼",
     "🐨", "🐸", "🦖", "🦕", "🐲", "🐉", "🦎", "🐍",
-    "🐢", "🐊", "🦈", "🐬", "🐳", "🐋", "🐙", "🦑",
+    "🐢", "💜", "🦈", "🐬", "🐳", "🐋", "🐙", "🦑",
     "🪼", "🦀", "🐡", "🐠", "🐟", "🐝", "🪲", "🐞",
     "🦋", "🕷️", "🦂", "🦟", "🪰", "🪱", "🐜", "🦗",
     "🌸", "🌺", "🌻", "🌷", "🌹", "🥀", "🌵", "🌴",
@@ -65,7 +65,7 @@ private val identityEmojiPool = listOf(
     "📀", "💿", "📼", "📷", "📸", "🎥", "📺", "📻",
     "📖", "📚", "✏️", "🖊️", "📎", "📌", "🧷", "✂️",
     "🔒", "🔓", "🗝️", "❤️", "🧡", "💛", "💚", "💙",
-    "💜", "🖤", "🤍", "🤎", "💔", "❣️", "💕", "💞",
+    "🐊", "🖤", "🤍", "🤎", "💔", "❣️", "💕", "💞",
     "💓", "💗", "💖", "💘", "💝", "☢️", "☣️", "⚠️",
     "🚫", "❌", "⭕", "💯", "💢", "♾️", "🔱", "⚜️",
 )
@@ -73,8 +73,17 @@ private val identityEmojiPool = listOf(
 fun User.stableEmojiIdentity(
     length: Int = 6
 ): String {
-    return stableHash()
-        .take(length)
+    val accountByte =
+        MessageDigest.getInstance("SHA-256")
+            .digest(id.value.toString().toByteArray())
+            .first()
+
+    val nameBytes =
+        stableHash()
+            .take(length)
+            .drop(1)
+
+    return (listOf(accountByte) + nameBytes)
         .joinToString("") { byte ->
             val index =
                 (byte.toInt() and 0xFF) % identityEmojiPool.size

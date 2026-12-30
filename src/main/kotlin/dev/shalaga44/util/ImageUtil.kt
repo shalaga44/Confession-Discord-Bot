@@ -13,16 +13,21 @@ object ImageUtil {
         return contentType != null && allowedMimeTypes.contains(contentType)
     }
 
-    fun spoilerFilename(
+    fun attachmentFilename(
         prefix: String,
         id: Int,
-        imageUrl: String
+        imageUrl: String,
+        spoiler: Boolean = true
     ): String {
         val extension =
-            imageUrl.substringAfterLast(".", "png")
-                .substringBefore("?")
+            imageUrl.substringBefore("?")
+                .substringAfterLast("/")
+                .substringAfterLast(".", "png")
                 .lowercase()
 
-        return "SPOILER_${prefix}-${id}.$extension"
+        val marker =
+            if (spoiler) "SPOILER_" else ""
+
+        return "$marker${prefix}-${id}.$extension"
     }
 }

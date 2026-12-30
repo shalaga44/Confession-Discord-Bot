@@ -15,7 +15,7 @@ object HelpEmbedFactory {
         field {
             name = "/confess"
             value =
-                "Submit an anonymous confession with optional image attachment."
+                "Submit an anonymous confession with optional image attachment. It posts in the channel you are in if that takes confessions, otherwise the default. Use the channel option to choose. You can also send it to me in a direct message and pick the server."
         }
 
         field {
@@ -57,7 +57,25 @@ object HelpEmbedFactory {
         field {
             name = "/config channel"
             value =
-                "Assign the confession destination channel."
+                "Set the current channel as the default confession channel."
+        }
+
+        field {
+            name = "/config addchannel"
+            value =
+                "Add the current channel as an extra confession channel."
+        }
+
+        field {
+            name = "/config removechannel"
+            value =
+                "Remove an extra confession channel."
+        }
+
+        field {
+            name = "/config listchannels"
+            value =
+                "Display all configured confession channels."
         }
 
         field {
@@ -69,7 +87,7 @@ object HelpEmbedFactory {
         field {
             name = "/config review"
             value =
-                "Enable or disable confession review mode."
+                "Enable or disable confession review mode. Submissions not reviewed within 30 days are rejected."
         }
 
         field {

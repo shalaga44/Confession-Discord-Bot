@@ -5,10 +5,15 @@ import dev.kord.common.entity.Permissions
 import dev.kord.core.Kord
 import dev.kord.rest.builder.interaction.*
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import java.io.File
+
+private const val CHANNEL_OPTION_DESCRIPTION =
+    "Where to post (empty: this channel if it takes confessions, else the default)"
 
 class CommandRegistrar(
     private val kord: Kord
@@ -54,6 +59,14 @@ class CommandRegistrar(
             ) {
                 required = false
             }
+
+            string(
+                name = "channel",
+                description = CHANNEL_OPTION_DESCRIPTION
+            ) {
+                required = false
+                autocomplete = true
+            }
         }
     }
 
@@ -62,6 +75,8 @@ class CommandRegistrar(
             name = "reply",
             description = "Reply anonymously to a confession"
         ) {
+            dmPermission = false
+
             integer(
                 name = "confession_id",
                 description = "Confession identifier"
@@ -84,6 +99,8 @@ class CommandRegistrar(
             name = "report",
             description = "Report a confession"
         ) {
+            dmPermission = false
+
             integer(
                 name = "confession_id",
                 description = "Confession identifier"
@@ -101,9 +118,34 @@ class CommandRegistrar(
             defaultMemberPermissions =
                 Permissions(Permission.Administrator)
 
+            dmPermission = false
+
             subCommand(
                 name = "channel",
                 description = "Configure confession channel"
+            )
+
+            subCommand(
+                name = "addchannel",
+                description = "Add this channel as an extra confession channel"
+            )
+
+            subCommand(
+                name = "removechannel",
+                description = "Remove an extra confession channel"
+            ) {
+                string(
+                    name = "channel",
+                    description = "Channel to remove (leave empty for this channel)"
+                ) {
+                    required = false
+                    autocomplete = true
+                }
+            }
+
+            subCommand(
+                name = "listchannels",
+                description = "List confession channels"
             )
 
             subCommand(
@@ -199,6 +241,12 @@ class CommandRegistrar(
                             "description",
                             "Submit an anonymous confession"
                         )
+                        putJsonArray("options") {
+                            add("message")
+                            add("image")
+                            add("channel")
+                        }
+                        put("channelDescription", CHANNEL_OPTION_DESCRIPTION)
                     }
                 )
 
@@ -209,6 +257,7 @@ class CommandRegistrar(
                             "description",
                             "Reply anonymously to a confession"
                         )
+                        put("dmPermission", false)
                     }
                 )
 
@@ -219,6 +268,7 @@ class CommandRegistrar(
                             "description",
                             "Report a confession"
                         )
+                        put("dmPermission", false)
                     }
                 )
 
@@ -229,6 +279,18 @@ class CommandRegistrar(
                             "description",
                             "Configure confession bot"
                         )
+                        put("dmPermission", false)
+                        putJsonArray("subcommands") {
+                            add("channel")
+                            add("addchannel")
+                            add("removechannel")
+                            add("listchannels")
+                            add("review")
+                            add("logging")
+                            add("addmodrole")
+                            add("removemodrole")
+                            add("listmodroles")
+                        }
                     }
                 )
 

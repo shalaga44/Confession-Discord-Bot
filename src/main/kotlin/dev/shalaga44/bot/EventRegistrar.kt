@@ -7,25 +7,35 @@ import dev.kord.core.Kord
 import dev.kord.core.behavior.channel.asChannelOf
 import dev.kord.core.behavior.channel.createMessage
 import dev.kord.core.behavior.edit
+import dev.kord.core.behavior.interaction.response.edit
+import dev.kord.core.behavior.interaction.response.respond
 import dev.kord.core.behavior.interaction.modal
 import dev.kord.core.behavior.interaction.respondEphemeral
+import dev.kord.core.behavior.interaction.suggestString
+import dev.kord.core.entity.Attachment
 import dev.kord.core.entity.Message
 import dev.kord.core.entity.channel.GuildChannel
 import dev.kord.core.entity.channel.GuildMessageChannel
 import dev.kord.core.entity.channel.MessageChannel
 import dev.kord.core.entity.channel.TextChannel
+import dev.kord.core.entity.channel.thread.ThreadChannel
+import dev.kord.core.entity.interaction.ActionInteraction
 import dev.kord.core.entity.interaction.ButtonInteraction
+import dev.kord.core.entity.interaction.GuildAutoCompleteInteraction
 import dev.kord.core.entity.interaction.GuildInteraction
 import dev.kord.core.entity.interaction.Interaction
 import dev.kord.core.entity.interaction.SubCommand
 import dev.kord.core.event.gateway.ReadyEvent
 import dev.kord.core.event.guild.GuildCreateEvent
+import dev.kord.core.event.interaction.AutoCompleteInteractionCreateEvent
 import dev.kord.core.event.interaction.ButtonInteractionCreateEvent
 import dev.kord.core.event.interaction.ChatInputCommandInteractionCreateEvent
+import dev.kord.core.event.interaction.SelectMenuInteractionCreateEvent
 import dev.kord.core.event.interaction.ModalSubmitInteractionCreateEvent
 import dev.kord.core.on
 import dev.kord.rest.builder.component.actionRow
 import dev.kord.rest.builder.component.*
+import dev.kord.rest.builder.message.EmbedBuilder
 import dev.kord.rest.builder.message.embed
 import dev.shalaga44.embeds.ConfessionEmbedFactory
 import dev.shalaga44.embeds.HelpEmbedFactory
@@ -41,7 +51,29 @@ import io.ktor.client.request.forms.*
 import dev.kord.rest.request.KtorRequestException
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.take
+import java.util.concurrent.ConcurrentHashMap
 import java.time.Instant
+
+private data class PendingConfession(
+    val authorId: Snowflake,
+    val content: String,
+    val imageUrl: String?,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+private const val PENDING_CONFESSION_MILLIS = 15 * 60 * 1000L
+
+private const val SERVER_DROPDOWN = "dm-server:"
+private const val CHANNEL_DROPDOWN = "dm-channel:"
+
+private const val BEING_REVIEWED =
+    "Someone else is reviewing this submission right now."
+
+private const val ALREADY_REVIEWED =
+    "This submission has already been reviewed."
+
+private const val UNSUPPORTED_IMAGE =
+    "That file type is not supported. Use a PNG, JPEG, WEBP or GIF image."
 
 private val Interaction.guildId: Snowflake?
     get() {
@@ -62,6 +94,9 @@ class EventRegistrar(
     private val moderationService = ModerationService()
     private val guildConfigService = GuildConfigService()
     private val replyService = ReplyService(confessionService)
+    private val destinations = ConfessionDestinations(kord, guildConfigService)
+    private val reviewExpiry = ReviewExpiry(kord, confessionService)
+    private val pendingConfessions = ConcurrentHashMap<String, PendingConfession>()
 
     private suspend fun resolveMemberColor(
         guildId: Long,
@@ -78,6 +113,287 @@ class EventRegistrar(
         registerInteractionListener()
         registerButtonListener()
         registerModalListener()
+        registerAutoCompleteListener()
+        registerDropdownListener()
+    }
+
+    private suspend fun registerAutoCompleteListener() {
+        kord.on<AutoCompleteInteractionCreateEvent> {
+            runCatching {
+                suggestChannels()
+            }.onFailure {
+                println(
+                    "Autocomplete failed: ${interaction.command.rootName} - ${it.message}"
+                )
+
+                it.printStackTrace()
+            }
+        }
+    }
+
+    private suspend fun AutoCompleteInteractionCreateEvent.suggestChannels() {
+        val command = interaction.command
+
+        val removing =
+            command.rootName == "config" &&
+                (command as? SubCommand)?.name == "removechannel"
+
+        if (command.rootName != "confess" && !removing) {
+            return
+        }
+
+        val settings =
+            (interaction as? GuildAutoCompleteInteraction)
+                ?.let { guildConfigService.getSettings(it.guildId.value.toLong()) }
+
+        val channelIds =
+            if (removing) {
+                settings?.additionalChannelIds
+            } else {
+                settings?.confessionChannelIds
+            }.orEmpty()
+
+        val typed =
+            interaction.focusedOption.value
+                .trim()
+                .removePrefix("#")
+
+        val suggestions =
+            channelIds.mapNotNull { channelId ->
+                val name =
+                    (destinations.channelOrNull(channelId) as? GuildChannel)?.name
+
+                val label =
+                    when {
+                        name == null && removing -> "Unavailable channel ($channelId)"
+                        name == null -> return@mapNotNull null
+                        channelId == settings?.confessionChannelId -> "#$name (default)"
+                        else -> "#$name"
+                    }
+
+                label.take(100) to channelId.toString()
+            }
+                .filter { (label, _) -> label.contains(typed, ignoreCase = true) }
+                .take(MAX_DROPDOWN_OPTIONS)
+
+        interaction.suggestString {
+            suggestions.forEach { (label, value) ->
+                choice(label, value)
+            }
+        }
+    }
+
+    private suspend fun registerDropdownListener() {
+        kord.on<SelectMenuInteractionCreateEvent> {
+            runCatching {
+                val componentId = interaction.componentId
+
+                if (componentId.startsWith(SERVER_DROPDOWN) ||
+                    componentId.startsWith(CHANNEL_DROPDOWN)
+                ) {
+                    handleDirectDestination(componentId)
+                }
+            }.onFailure {
+                println(
+                    "Dropdown interaction failed: ${interaction.componentId} - ${it.message}"
+                )
+
+                it.printStackTrace()
+
+                crashReporter.report(
+                    context =
+                        """
+                        Event Type: SelectMenuInteractionCreateEvent
+                        Component ID: ${interaction.componentId}
+                        User: ${interaction.user.id.value}
+                        """.trimIndent(),
+                    throwable = it
+                )
+
+                interaction.reportFailure()
+            }
+        }
+    }
+
+    private suspend fun ChatInputCommandInteractionCreateEvent.startDirectConfession() {
+        val message =
+            interaction.command.strings["message"]
+                ?: return
+
+        val image =
+            interaction.command.attachments["image"]
+
+        val response =
+            interaction.deferEphemeralResponse()
+
+        val moderation =
+            moderationService.moderate(message)
+
+        val refusal =
+            when {
+                !moderation.accepted -> moderation.reason ?: "Message rejected"
+                image != null && !isSupportedImage(image) -> UNSUPPORTED_IMAGE
+                else -> null
+            }
+
+        if (refusal != null) {
+            response.respond { content = refusal }
+            return
+        }
+
+        val servers =
+            destinations.serversFor(interaction.user.id)
+
+        if (servers.isEmpty()) {
+            response.respond {
+                content =
+                    "None of your servers has a confession channel you can post in."
+            }
+
+            return
+        }
+
+        val expired =
+            System.currentTimeMillis() - PENDING_CONFESSION_MILLIS
+
+        pendingConfessions.values.removeIf { it.createdAt < expired }
+
+        val key =
+            interaction.id.value.toString()
+
+        pendingConfessions[key] =
+            PendingConfession(
+                authorId = interaction.user.id,
+                content = message,
+                imageUrl = image?.url
+            )
+
+        response.respond {
+            content = "Which server should this confession go to?"
+
+            actionRow {
+                stringSelect("$SERVER_DROPDOWN$key") {
+                    placeholder = "Choose a server"
+
+                    servers.take(MAX_DROPDOWN_OPTIONS).forEach { server ->
+                        options.add(
+                            SelectOptionBuilder(server.name.take(100), server.id.toString())
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun SelectMenuInteractionCreateEvent.handleDirectDestination(
+        componentId: String
+    ) {
+        val choosingServer =
+            componentId.startsWith(SERVER_DROPDOWN)
+
+        val parts =
+            componentId.substringAfter(':').split(':')
+
+        val key = parts[0]
+
+        val selected =
+            interaction.values.firstOrNull()?.toLongOrNull()
+                ?: return
+
+        val guildId =
+            if (choosingServer) {
+                selected
+            } else {
+                parts.getOrNull(1)?.toLongOrNull()
+                    ?: return
+            }
+
+        val response =
+            interaction.deferEphemeralMessageUpdate()
+
+        suspend fun finish(text: String) {
+            response.edit {
+                content = text
+                components = mutableListOf()
+            }
+        }
+
+        val pending =
+            pendingConfessions[key]
+                ?.takeIf { it.authorId == interaction.user.id }
+                ?: return finish("This confession has expired. Please run `/confess` again.")
+
+        val server =
+            destinations.serverFor(interaction.user.id, guildId)
+                ?: return finish("You can no longer post there. Please run `/confess` again.")
+
+        if (choosingServer && server.channels.size > 1) {
+            response.edit {
+                content = "Which channel in **${server.name}**?"
+                components = mutableListOf()
+
+                actionRow {
+                    stringSelect("$CHANNEL_DROPDOWN$key:$guildId") {
+                        placeholder = "Choose a channel"
+
+                        server.channels.take(MAX_DROPDOWN_OPTIONS).forEach { channel ->
+                            options.add(
+                                SelectOptionBuilder(channel.label, channel.id.toString())
+                            )
+                        }
+                    }
+                }
+            }
+
+            return
+        }
+
+        val channel =
+            if (choosingServer) {
+                server.channels.single()
+            } else {
+                server.channels.firstOrNull { it.id == selected }
+                    ?: return finish("You can no longer post there. Please run `/confess` again.")
+            }
+
+        pendingConfessions.remove(key)
+            ?: return
+
+        finish("Sending your confession...")
+
+        submitConfession(
+            guildId = server.id,
+            requestedChannel = channel.id.toString(),
+            authorId = pending.authorId.value.toLong(),
+            content = pending.content,
+            imageUrl = pending.imageUrl,
+            responder = { finish("$it\nServer: **${server.name}**") }
+        )
+    }
+
+    private fun isSupportedImage(attachment: Attachment): Boolean =
+        ImageUtil.isSupportedMimeType(
+            attachment.contentType?.substringBefore(';')
+        )
+
+    private suspend fun confessionChannelAt(
+        guildId: Long,
+        channelId: Long
+    ): Long? {
+        val configured =
+            guildConfigService.getSettings(guildId)
+                ?.confessionChannelIds
+                ?: return null
+
+        if (channelId in configured) {
+            return channelId
+        }
+
+        return (destinations.channelOrNull(channelId) as? ThreadChannel)
+            ?.parentId
+            ?.value
+            ?.toLong()
+            ?.takeIf { it in configured }
     }
 
     private suspend fun registerReadyListener() {
@@ -123,7 +439,19 @@ class EventRegistrar(
     private suspend fun registerInteractionListener() {
         kord.on<ChatInputCommandInteractionCreateEvent> {
             runCatching {
-                when (interaction.command.rootName) {
+                val rootName = interaction.command.rootName
+
+                if (interaction !is GuildInteraction &&
+                    rootName in setOf("reply", "report", "config")
+                ) {
+                    interaction.respondEphemeral {
+                        content = "`/$rootName` only works inside a server."
+                    }
+
+                    return@runCatching
+                }
+
+                when (rootName) {
                     "confess" -> handleConfession()
                     "reply" -> handleReply()
                     "report" -> handleReport()
@@ -147,6 +475,23 @@ class EventRegistrar(
                         """.trimIndent(),
                     throwable = it
                 )
+
+                interaction.reportFailure()
+            }
+        }
+    }
+
+    private suspend fun ActionInteraction.reportFailure() {
+        val message =
+            "An internal error occurred. Please try again, or tell a server administrator."
+
+        runCatching {
+            respondEphemeral { content = message }
+        }.onFailure {
+            runCatching {
+                kord.rest.interaction.modifyInteractionResponse(applicationId, token) {
+                    content = message
+                }
             }
         }
     }
@@ -158,11 +503,11 @@ class EventRegistrar(
 
                 when {
                     componentId.startsWith("approve:") -> {
-                        handleApprove(componentId)
+                        approveExclusively(componentId) { handleApprove(componentId) }
                     }
 
                     componentId.startsWith("approve-reply:") -> {
-                        handleApproveReply(componentId)
+                        approveExclusively(componentId) { handleApproveReply(componentId) }
                     }
 
                     componentId.startsWith("reject:") -> {
@@ -174,35 +519,7 @@ class EventRegistrar(
                     }
 
                     componentId == "submit-confession" -> {
-                        interaction.modal(
-                            title = "Submit Anonymous Confession",
-                            customId = "submit-confession-modal"
-                        ) {
-                            actionRow {
-                                textInput(
-                                    style = dev.kord.common.entity.TextInputStyle.Paragraph,
-                                    customId = "confession-content",
-                                    label = "Confession"
-                                ) {
-                                    required = true
-                                    placeholder =
-                                        "Write your anonymous confession"
-                                    allowedLength = 1..4000
-                                }
-                            }
-
-                            actionRow {
-                                textInput(
-                                    style = dev.kord.common.entity.TextInputStyle.Short,
-                                    customId = "confession-image-url",
-                                    label = "Attachment URL (optional)"
-                                ) {
-                                    required = false
-                                    placeholder =
-                                        "https://example.com/image.png"
-                                }
-                            }
-                        }
+                        handleConfessionForm()
                     }
 
                     else -> {}
@@ -225,30 +542,53 @@ class EventRegistrar(
                     throwable = it
                 )
 
-                runCatching {
-                    interaction.respondEphemeral {
-                        content =
-                            "An internal error occurred while processing this action."
-                    }
-                }
+                interaction.reportFailure()
             }
         }
     }
 
     private suspend fun registerModalListener() {
         kord.on<ModalSubmitInteractionCreateEvent> {
-            when {
-                interaction.modalId == "submit-confession-modal" -> {
-                    handleSubmitConfessionModal()
-                }
+            runCatching {
+                when {
+                    interaction.modalId == "submit-confession-modal" -> {
+                        handleSubmitConfessionModal()
+                    }
 
-                interaction.modalId.startsWith("reply-modal:") -> {
-                    handleReplyModal(interaction.modalId)
-                }
+                    interaction.modalId.startsWith("reply-modal:") -> {
+                        handleReplyModal(interaction.modalId)
+                    }
 
-                interaction.modalId.startsWith("reject-modal:") -> {
-                    handleRejectModal(interaction.modalId)
+                    interaction.modalId.startsWith("reject-modal:") -> {
+                        val confessionId =
+                            interaction.modalId.substringAfter(':').toIntOrNull()
+
+                        if (confessionId != null &&
+                            !reviewExpiry.exclusively(confessionId) { handleRejectModal(interaction.modalId) }
+                        ) {
+                            interaction.respondEphemeral { content = BEING_REVIEWED }
+                        }
+                    }
                 }
+            }.onFailure {
+                println(
+                    "Modal interaction failed: ${interaction.modalId} - ${it.message}"
+                )
+
+                it.printStackTrace()
+
+                crashReporter.report(
+                    context =
+                        """
+                        Event Type: ModalSubmitInteractionCreateEvent
+                        Modal ID: ${interaction.modalId}
+                        Guild: ${interaction.guildId?.value}
+                        User: ${interaction.user.id.value}
+                        """.trimIndent(),
+                    throwable = it
+                )
+
+                interaction.reportFailure()
             }
         }
     }
@@ -335,6 +675,65 @@ class EventRegistrar(
         return true
     }
 
+    private suspend fun ButtonInteractionCreateEvent.handleConfessionForm() {
+        val guildId =
+            interaction.guildId?.value?.toLong()
+                ?: return
+
+        val settings =
+            guildConfigService.getSettings(guildId)
+
+        val channels =
+            settings?.let { destinations.channelChoices(it) }
+                .orEmpty()
+
+        val selected =
+            confessionChannelAt(
+                guildId = guildId,
+                channelId = interaction.channelId.value.toLong()
+            )
+                ?: settings?.confessionChannelId
+
+        kord.rest.interaction.createModalInteractionResponse(
+            interaction.id,
+            interaction.token,
+            confessionModal(
+                title = "Submit Anonymous Confession",
+                customId = "submit-confession-modal",
+                channels = channels,
+                selectedChannelId = selected
+            )
+        )
+    }
+
+    private suspend fun ButtonInteractionCreateEvent.approveExclusively(
+        componentId: String,
+        approve: suspend () -> Unit
+    ) {
+        val confessionId =
+            componentId.substringAfter(':').toIntOrNull()
+                ?: return
+
+        if (!reviewExpiry.exclusively(confessionId, approve)) {
+            interaction.respondEphemeral { content = BEING_REVIEWED }
+        }
+    }
+
+    private suspend fun ActionInteraction.isOpenForReview(
+        submission: dev.shalaga44.models.Confession
+    ): Boolean {
+        val refusal =
+            when {
+                submission.guildId != guildId?.value?.toLong() -> "This submission no longer exists."
+                !submission.awaitsReview -> ALREADY_REVIEWED
+                else -> return true
+            }
+
+        respondEphemeral { content = refusal }
+
+        return false
+    }
+
     private suspend fun ButtonInteractionCreateEvent.handleApprove(
         componentId: String
     ) {
@@ -352,28 +751,41 @@ class EventRegistrar(
                 confessionId = confessionId.toInt())
                 ?: return
 
+        if (!interaction.isOpenForReview(confession)) {
+            return
+        }
+
         val channel = kord.getChannel(
             Snowflake(confession.channelId)
         )
             ?.asChannelOf<MessageChannel>()
             ?: return
 
+        val response =
+            interaction.deferEphemeralResponse()
+
+        val approvedImageUrl =
+            confession.imageUrl?.let {
+                interaction.message.attachments.firstOrNull()?.url ?: it
+            }
+
         val publishedMessage = channel.createMessage {
-            confession.imageUrl?.let { imageUrl ->
+            approvedImageUrl?.let { imageUrl ->
                 val imageBytes =
                     java.net.URL(imageUrl)
                         .openStream()
                         .readBytes()
 
-                val spoilerFilename =
-                    ImageUtil.spoilerFilename(
+                val filename =
+                    ImageUtil.attachmentFilename(
                         prefix = "confession",
                         id = confession.id,
-                        imageUrl = imageUrl
+                        imageUrl = imageUrl,
+                        spoiler = confession.spoilerImage
                     )
 
                 addFile(
-                    name = spoilerFilename,
+                    name = filename,
                     contentProvider = ChannelProvider {
                         io.ktor.utils.io.ByteReadChannel(imageBytes)
                     }
@@ -403,6 +815,20 @@ class EventRegistrar(
                         embedColor = embedColor
                     )
                     .invoke(this)
+
+                publicCodename(confession)
+
+                approvedImageUrl
+                    ?.takeUnless { confession.spoilerImage }
+                    ?.let {
+                        image = "attachment://" +
+                            ImageUtil.attachmentFilename(
+                                prefix = "confession",
+                                id = confession.id,
+                                imageUrl = it,
+                                spoiler = false
+                            )
+                    }
             }
 
             actionRow {
@@ -434,9 +860,11 @@ class EventRegistrar(
         }
 
         confessionService.updateMessageId(
-            confessionId = confession.publicConfessionId,
+            confessionId = confession.id,
             messageId = publishedMessage.id.value.toLong()
         )
+
+        confessionService.setReviewStatus(confession.id, dev.shalaga44.models.ReviewStatus.APPROVED)
 
         val reviewedAt =
             "<t:${Instant.now().epochSecond}:F>"
@@ -454,6 +882,12 @@ class EventRegistrar(
                         )
                     )
                     .invoke(this)
+
+                field {
+                    name = "Destination"
+                    value = "<#${confession.channelId}>"
+                    inline = true
+                }
 
                 field {
                     name = "Reviewed By"
@@ -478,7 +912,7 @@ class EventRegistrar(
         val jumpUrl =
             "https://discord.com/channels/${confession.guildId}/${confession.channelId}/${publishedMessage.id.value}"
 
-        interaction.respondEphemeral {
+        response.respond {
             content =
                 "Confession #${confession.publicConfessionId} approved and published.\n$jumpUrl"
 
@@ -503,6 +937,10 @@ class EventRegistrar(
             )
                 ?: return
 
+        if (!interaction.isOpenForReview(reply)) {
+            return
+        }
+
         val parentConfessionId =
             reply.parentConfessionId
                 ?: return
@@ -517,6 +955,14 @@ class EventRegistrar(
             ensureReplyThread(parentConfession)
                 ?: return
 
+        val response =
+            interaction.deferEphemeralResponse()
+
+        val approvedImageUrl =
+            reply.imageUrl?.let {
+                interaction.message.attachments.firstOrNull()?.url ?: it
+            }
+
         val targetMessageId =
             if (parentConfession.channelId == thread.id.value.toLong()) {
                 parentConfession.messageId
@@ -525,21 +971,22 @@ class EventRegistrar(
             }
 
         val replyMessage = thread.createMessageWithSafeReference(targetMessageId, parentConfession.content) {
-            reply.imageUrl?.let { imageUrl ->
+            approvedImageUrl?.let { imageUrl ->
                 val imageBytes =
                     java.net.URL(imageUrl)
                         .openStream()
                         .readBytes()
 
-                val spoilerFilename =
-                    ImageUtil.spoilerFilename(
+                val filename =
+                    ImageUtil.attachmentFilename(
                         prefix = "reply",
                         id = reply.id,
-                        imageUrl = imageUrl
+                        imageUrl = imageUrl,
+                        spoiler = reply.spoilerImage
                     )
 
                 addFile(
-                    name = spoilerFilename,
+                    name = filename,
                     contentProvider = ChannelProvider {
                         io.ktor.utils.io.ByteReadChannel(imageBytes)
                     }
@@ -559,16 +1006,19 @@ class EventRegistrar(
                     )
                     .invoke(this)
 
-                reply.imageUrl?.let { imageUrl ->
-                    val spoilerFilename =
-                        ImageUtil.spoilerFilename(
-                            prefix = "reply",
-                            id = reply.id,
-                            imageUrl = imageUrl
-                        )
+                publicCodename(reply)
 
-                    image = "attachment://$spoilerFilename"
-                }
+                approvedImageUrl
+                    ?.takeUnless { reply.spoilerImage }
+                    ?.let {
+                        image = "attachment://" +
+                            ImageUtil.attachmentFilename(
+                                prefix = "reply",
+                                id = reply.id,
+                                imageUrl = it,
+                                spoiler = false
+                            )
+                    }
             }
         }
 
@@ -594,6 +1044,8 @@ class EventRegistrar(
             confessionId = reply.id,
             messageId = replyMessage.id.value.toLong()
         )
+
+        confessionService.setReviewStatus(reply.id, dev.shalaga44.models.ReviewStatus.APPROVED)
 
         val reviewedAt =
             "<t:${Instant.now().epochSecond}:F>"
@@ -633,7 +1085,7 @@ class EventRegistrar(
             components = mutableListOf()
         }
 
-        interaction.respondEphemeral {
+        response.respond {
             content =
                 "Reply for confession #${parentConfession.publicConfessionId} approved and published."
         }
@@ -651,43 +1103,7 @@ class EventRegistrar(
             title = "Submit a Reply",
             customId = "reply-modal:$messageId"
         ) {
-            actionRow {
-                textInput(
-                    style = dev.kord.common.entity.TextInputStyle.Paragraph,
-                    customId = "reply-content",
-                    label = "Reply"
-                ) {
-                    required = true
-                    placeholder =
-                        "Write your anonymous reply"
-                    allowedLength = 0..2000
-                }
-            }
-
-            actionRow {
-                textInput(
-                    style = dev.kord.common.entity.TextInputStyle.Short,
-                    customId = "reply-message-id",
-                    label = "Message To Reply To"
-                ) {
-                    required = false
-                    value = messageId.toString()
-                    placeholder =
-                        "Message ID or Discord message link"
-                }
-            }
-
-            actionRow {
-                textInput(
-                    style = dev.kord.common.entity.TextInputStyle.Short,
-                    customId = "reply-attachment-url",
-                    label = "Attachment URL (optional)"
-                ) {
-                    required = false
-                    placeholder =
-                        "https://example.com/image.png"
-                }
-            }
+            replyForm(messageId)
         }
     }
 
@@ -699,15 +1115,18 @@ class EventRegistrar(
                 .toLongOrNull()
                 ?: return
 
+        val response =
+            interaction.deferEphemeralResponse()
+
         val components =
             interaction.textInputs
 
         val replyContent =
-            components["reply-content"]?.value
+            components[REPLY_CONTENT_FIELD]?.value
                 ?.trim()
                 ?.takeIf { it.isNotBlank() }
                 ?: run {
-                    interaction.respondEphemeral {
+                    response.respond {
                         content = "Reply content is required."
                     }
 
@@ -715,7 +1134,7 @@ class EventRegistrar(
                 }
 
         val messageField =
-            components["reply-message-id"]?.value
+            components[REPLY_TARGET_FIELD]?.value
                 ?.trim()
 
         val resolvedMessageId =
@@ -724,10 +1143,16 @@ class EventRegistrar(
                 ?.toLongOrNull()
                 ?: defaultMessageId
 
+        val upload =
+            interaction.resolvedObjects?.attachments?.values?.firstOrNull()
+
+        if (upload != null && !isSupportedImage(upload)) {
+            response.respond { content = UNSUPPORTED_IMAGE }
+            return
+        }
+
         val attachmentUrl =
-            components["reply-attachment-url"]?.value
-                ?.trim()
-                ?.takeIf { it.isNotBlank() }
+            upload?.url
 
         val confession =
             confessionService.getConfessionByMessageId(
@@ -735,7 +1160,7 @@ class EventRegistrar(
                 messageId = resolvedMessageId
             )
                 ?: run {
-                    interaction.respondEphemeral {
+                    response.respond {
                         content = "Unable to resolve reply target."
                     }
 
@@ -751,7 +1176,7 @@ class EventRegistrar(
         val thread =
             ensureReplyThread(confession)
                 ?: run {
-                    interaction.respondEphemeral {
+                    response.respond {
                         this.content = "Unable to create reply thread."
                     }
 
@@ -761,6 +1186,9 @@ class EventRegistrar(
         val settings =
             guildConfigService.getSettings(confession.guildId)
 
+        val options =
+            interaction.submissionOptions()
+
         val replyRecord =
             confessionService.createConfession(
                 guildId = confession.guildId,
@@ -769,8 +1197,12 @@ class EventRegistrar(
                 content = content,
                 imageUrl = attachmentUrl,
                 parentConfessionId = confession.id,
-                messageId = 0L
+                messageId = 0L,
+                spoilerImage = options.spoilerImage,
+                hideCodename = options.hideCodename
             )
+
+        reviewExpiry.sweepInBackground(confession.guildId)
 
         if (settings?.reviewEnabled == true) {
             val loggingChannelId =
@@ -790,15 +1222,15 @@ class EventRegistrar(
                                 .openStream()
                                 .readBytes()
 
-                        val spoilerFilename =
-                            ImageUtil.spoilerFilename(
+                        val filename =
+                            ImageUtil.attachmentFilename(
                                 prefix = "reply-review",
                                 id = replyRecord.id,
                                 imageUrl = resolvedImageUrl
                             )
 
                         addFile(
-                            name = spoilerFilename,
+                            name = filename,
                             contentProvider = ChannelProvider {
                                 io.ktor.utils.io.ByteReadChannel(imageBytes)
                             }
@@ -806,24 +1238,31 @@ class EventRegistrar(
                     }
 
                     embed {
+                        val submitter =
+                            kord.getUser(Snowflake(replyRecord.authorId))
+                                ?.asMemberOrNull(Snowflake(replyRecord.guildId))
+
                         ConfessionEmbedFactory
                             .buildReplyEmbed(
                                 confessionId = confession.publicConfessionId,
                                 content = content,
-                                authorId = confession.authorId,
+                                authorId = replyRecord.authorId,
                                 titleText = "Pending Anonymous Reply (#${confession.publicConfessionId})",
-                                embedColor = resolveMemberColor(
-                                    guildId = confession.guildId,
-                                    authorId = confession.authorId
-                                )
+                                embedColor = submitter?.displayColor()
                             )
                             .invoke(this)
 
                         field {
                             name = "Replying To"
-                            value =
-                                confession.content
-                                    .take(1024)
+                            value = replyingTo(confession)
+                        }
+
+                        submitter?.let {
+                            field {
+                                name = "Submitted By"
+                                value = it.stableEmojiIdentity()
+                                inline = true
+                            }
                         }
 
                         footer {
@@ -846,10 +1285,16 @@ class EventRegistrar(
                             label = "Reject Reply"
                         }
                     }
+                }?.also { card ->
+                    confessionService.markPendingReview(
+                        confessionId = replyRecord.id,
+                        channelId = card.channelId.value.toLong(),
+                        messageId = card.id.value.toLong()
+                    )
                 }
             }
 
-            interaction.respondEphemeral {
+            response.respond {
                 this.content =
                     "Anonymous reply submitted for moderator review."
             }
@@ -871,15 +1316,16 @@ class EventRegistrar(
                         .openStream()
                         .readBytes()
 
-                val spoilerFilename =
-                    ImageUtil.spoilerFilename(
+                val filename =
+                    ImageUtil.attachmentFilename(
                         prefix = "reply",
                         id = replyRecord.id,
-                        imageUrl = imageUrl
+                        imageUrl = imageUrl,
+                        spoiler = replyRecord.spoilerImage
                     )
 
                 addFile(
-                    name = spoilerFilename,
+                    name = filename,
                     contentProvider = ChannelProvider {
                         io.ktor.utils.io.ByteReadChannel(imageBytes)
                     })
@@ -898,16 +1344,19 @@ class EventRegistrar(
                     )
                     .invoke(this)
 
-                attachmentUrl?.let { imageUrl ->
-                    val spoilerFilename =
-                        ImageUtil.spoilerFilename(
-                            prefix = "reply",
-                            id = replyRecord.id,
-                            imageUrl = imageUrl
-                        )
+                publicCodename(replyRecord)
 
-                    image = "attachment://$spoilerFilename"
-                }
+                attachmentUrl
+                    ?.takeUnless { replyRecord.spoilerImage }
+                    ?.let {
+                        image = "attachment://" +
+                            ImageUtil.attachmentFilename(
+                                prefix = "reply",
+                                id = replyRecord.id,
+                                imageUrl = it,
+                                spoiler = false
+                            )
+                    }
             }
         }
 
@@ -927,7 +1376,7 @@ class EventRegistrar(
             messageId = replyMessage.id.value.toLong()
         )
 
-        interaction.respondEphemeral {
+        response.respond {
             this.content =
                 "Anonymous reply delivered to confession #${confession.publicConfessionId}."
         }
@@ -945,16 +1394,20 @@ class EventRegistrar(
                 .toIntOrNull()
                 ?: return
 
+        val submission =
+            confessionService.getConfessionById(confessionId)
+                ?: return
+
+        if (!interaction.isOpenForReview(submission)) {
+            return
+        }
+
         interaction.modal(
             title = "Reject Confession",
             customId = "reject-modal:$confessionId"
         ) {
-            actionRow {
-                textInput(
-                    style = dev.kord.common.entity.TextInputStyle.Paragraph,
-                    customId = "reject-reason",
-                    label = "Reason For Rejection"
-                ) {
+            label("Reason For Rejection") {
+                textInput(dev.kord.common.entity.TextInputStyle.Paragraph, "reject-reason") {
                     required = true
                     placeholder =
                         "Explain why this confession was rejected"
@@ -978,6 +1431,10 @@ class EventRegistrar(
             )
                 ?: return
 
+        if (!interaction.isOpenForReview(confession)) {
+            return
+        }
+
         val reason =
             interaction.textInputs["reject-reason"]
                 ?.value
@@ -991,81 +1448,12 @@ class EventRegistrar(
                     return
                 }
 
-        val reviewedAt =
-            "<t:${Instant.now().epochSecond}:F>"
-
-        interaction.message?.edit {
-            embed {
-                ConfessionEmbedFactory
-                    .buildConfessionEmbed(
-                        confessionId = confession.id,
-                        content = confession.content,
-                        authorId = confession.authorId,
-                        embedColor = resolveMemberColor(
-                            guildId = confession.guildId,
-                            authorId = confession.authorId
-                        )
-                    )
-                    .invoke(this)
-
-                field {
-                    name = "Reviewed By"
-                    value = interaction.user.mention
-                    inline = true
-                }
-
-                field {
-                    name = "Reviewed At"
-                    value = reviewedAt
-                    inline = true
-                }
-
-                field {
-                    name = "Reason"
-                    value = reason
-                }
-
-                footer {
-                    text = "Rejected"
-                }
-            }
-
-            components = mutableListOf()
-        }
-
-        runCatching {
-            val user =
-                kord.getUser(
-                    Snowflake(confession.authorId)
-                )
-
-            val location =
-                "<#${confession.channelId}>"
-
-            user?.getDmChannel()
-                ?.createMessage {
-                    embed {
-                        title = "Confession Denied"
-                        description =
-                            """
-                            Your confession has been denied in $location.
-
-                            "${confession.content}"
-                            """.trimIndent()
-
-                        field {
-                            name = "Reason"
-                            value = reason
-                        }
-
-                        color = dev.kord.common.Color(0xED4245)
-
-                        footer {
-                            text = "Confession #${confession.publicConfessionId}"
-                        }
-                    }
-                }
-        }
+        reviewExpiry.reject(
+            card = interaction.message,
+            confession = confession,
+            reviewer = interaction.user.id,
+            reason = reason
+        )
 
         interaction.respondEphemeral {
             content =
@@ -1076,27 +1464,36 @@ class EventRegistrar(
     private suspend fun ChatInputCommandInteractionCreateEvent.handleConfession() {
         val guildId =
             (interaction as? GuildInteraction)?.guildId?.value?.toLong()
-                ?: return
+                ?: return startDirectConfession()
 
         val message =
             interaction.command.strings["message"]
                 ?: return
 
-        val imageUrl =
+        val image =
             interaction.command.attachments["image"]
-                ?.url
+
+        val response =
+            interaction.deferEphemeralResponse()
+
+        if (image != null && !isSupportedImage(image)) {
+            response.respond { content = UNSUPPORTED_IMAGE }
+            return
+        }
 
         submitConfession(
             guildId = guildId,
+            requestedChannel =
+                interaction.command.strings["channel"]
+                    ?: confessionChannelAt(
+                        guildId = guildId,
+                        channelId = interaction.channelId.value.toLong()
+                    )?.toString(),
             authorId = interaction.user.id.value.toLong(),
             content = message,
-            imageUrl = imageUrl,
-            sourceChannelId = interaction.channelId.value.toLong(),
-            sourceChannelName =
-                interaction.channel.asChannel().data.name.value
-                    ?: "unknown-channel",
+            imageUrl = image?.url,
             responder = {
-                interaction.respondEphemeral {
+                response.respond {
                     this.content = it
                 }
             }
@@ -1108,36 +1505,48 @@ class EventRegistrar(
             interaction.guildId?.value?.toLong()
                 ?: return
 
+        val response =
+            interaction.deferEphemeralResponse()
+
         val content =
-            interaction.textInputs["confession-content"]
+            interaction.textInputs[CONFESSION_CONTENT_FIELD]
                 ?.value
                 ?.trim()
                 ?.takeIf { it.isNotBlank() }
                 ?: run {
-                    interaction.respondEphemeral {
+                    response.respond {
                         this.content = "Confession content is required."
                     }
 
                     return
                 }
 
-        val imageUrl =
-            interaction.textInputs["confession-image-url"]
-                ?.value
-                ?.trim()
-                ?.takeIf { it.isNotBlank() }
+        val upload =
+            interaction.resolvedObjects?.attachments?.values?.firstOrNull()
+
+        if (upload != null && !isSupportedImage(upload)) {
+            response.respond { this.content = UNSUPPORTED_IMAGE }
+            return
+        }
+
+        val requestedChannel =
+            interaction.stringSelects[CONFESSION_CHANNEL_FIELD]
+                ?.values
+                ?.firstOrNull()
+                ?: confessionChannelAt(
+                    guildId = guildId,
+                    channelId = interaction.channelId.value.toLong()
+                )?.toString()
 
         submitConfession(
             guildId = guildId,
+            requestedChannel = requestedChannel,
             authorId = interaction.user.id.value.toLong(),
             content = content,
-            imageUrl = imageUrl,
-            sourceChannelId = interaction.channelId.value.toLong(),
-            sourceChannelName =
-                interaction.channel.asChannel().data.name.value
-                    ?: "unknown-channel",
+            imageUrl = upload?.url,
+            options = interaction.submissionOptions(),
             responder = {
-                interaction.respondEphemeral {
+                response.respond {
                     this.content = it
                 }
             }
@@ -1146,11 +1555,11 @@ class EventRegistrar(
 
     private suspend fun submitConfession(
         guildId: Long,
+        requestedChannel: String?,
         authorId: Long,
         content: String,
         imageUrl: String?,
-        sourceChannelId: Long,
-        sourceChannelName: String,
+        options: SubmissionOptions = SubmissionOptions(),
         responder: suspend (String) -> Unit
     ) {
         val moderation =
@@ -1181,7 +1590,23 @@ class EventRegistrar(
         }
 
         val channelId =
-            settings.confessionChannelId
+            settings.resolveTargetChannel(requestedChannel)
+
+        if (channelId == null) {
+            val available =
+                settings.confessionChannelIds
+                    .joinToString(", ") { "<#$it>" }
+
+            responder(
+                """
+                That channel is not set up for confessions.
+                
+                Pick one from the suggestions: $available
+                """.trimIndent()
+            )
+
+            return
+        }
 
         if (settings.reviewEnabled &&
             settings.loggingChannelId == null
@@ -1198,6 +1623,21 @@ class EventRegistrar(
             return
         }
 
+        val channel =
+            destinations.channelOrNull(channelId) as? MessageChannel
+
+        if (channel == null) {
+            responder(
+                """
+                The confession channel is not available.
+                
+                An administrator needs to check the channel configuration with `/config listchannels`.
+                """.trimIndent()
+            )
+
+            return
+        }
+
         val confession =
             confessionService.createConfession(
                 guildId = guildId,
@@ -1206,8 +1646,12 @@ class EventRegistrar(
                 content = content,
                 imageUrl = imageUrl,
                 parentConfessionId = null,
-                messageId = 0L
+                messageId = 0L,
+                spoilerImage = options.spoilerImage,
+                hideCodename = options.hideCodename
             )
+
+        reviewExpiry.sweepInBackground(guildId)
 
         if (settings.reviewEnabled) {
             val loggingChannelId =
@@ -1227,15 +1671,15 @@ class EventRegistrar(
                             .openStream()
                             .readBytes()
 
-                    val spoilerFilename =
-                        ImageUtil.spoilerFilename(
+                    val filename =
+                        ImageUtil.attachmentFilename(
                             prefix = "review",
                             id = confession.id,
                             imageUrl = resolvedImageUrl
                         )
 
                     addFile(
-                        name = spoilerFilename,
+                        name = filename,
                         contentProvider = ChannelProvider {
                             io.ktor.utils.io.ByteReadChannel(imageBytes)
                         }
@@ -1257,6 +1701,12 @@ class EventRegistrar(
                             embedColor = member?.displayColor()
                         )
                         .invoke(this)
+
+                    field {
+                        name = "Destination"
+                        value = "<#$channelId>"
+                        inline = true
+                    }
 
                     member?.let {
                         field {
@@ -1286,6 +1736,12 @@ class EventRegistrar(
                         label = "Reject"
                     }
                 }
+            }?.also { card ->
+                confessionService.markPendingReview(
+                    confessionId = confession.id,
+                    channelId = card.channelId.value.toLong(),
+                    messageId = card.id.value.toLong()
+                )
             }
 
             responder(
@@ -1295,13 +1751,6 @@ class EventRegistrar(
             return
         }
 
-        val channel =
-            kord.getChannel(
-                Snowflake(channelId)
-            )
-                ?.asChannelOf<MessageChannel>()
-                ?: return
-
         val publishedMessage =
             channel.createMessage {
                 imageUrl?.let { resolvedImageUrl ->
@@ -1310,15 +1759,16 @@ class EventRegistrar(
                             .openStream()
                             .readBytes()
 
-                    val spoilerFilename =
-                        ImageUtil.spoilerFilename(
+                    val filename =
+                        ImageUtil.attachmentFilename(
                             prefix = "confession",
                             id = confession.id,
-                            imageUrl = resolvedImageUrl
+                            imageUrl = resolvedImageUrl,
+                            spoiler = confession.spoilerImage
                         )
 
                     addFile(
-                        name = spoilerFilename,
+                        name = filename,
                         contentProvider = ChannelProvider {
                             io.ktor.utils.io.ByteReadChannel(imageBytes)
                         }
@@ -1338,16 +1788,19 @@ class EventRegistrar(
                         )
                         .invoke(this)
 
-                    imageUrl?.let { resolvedImageUrl ->
-                        val spoilerFilename =
-                            ImageUtil.spoilerFilename(
-                                prefix = "confession",
-                                id = confession.id,
-                                imageUrl = resolvedImageUrl
-                            )
+                    publicCodename(confession)
 
-                        image = "attachment://$spoilerFilename"
-                    }
+                    imageUrl
+                        ?.takeUnless { confession.spoilerImage }
+                        ?.let {
+                            image = "attachment://" +
+                                ImageUtil.attachmentFilename(
+                                    prefix = "confession",
+                                    id = confession.id,
+                                    imageUrl = it,
+                                    spoiler = false
+                                )
+                        }
                 }
 
                 actionRow {
@@ -1433,6 +1886,8 @@ class EventRegistrar(
                 messageId = 0L,
             )
 
+        reviewExpiry.sweepInBackground(confession.guildId)
+
         if (settings?.reviewEnabled == true) {
             val loggingChannelId =
                 settings.loggingChannelId
@@ -1446,24 +1901,31 @@ class EventRegistrar(
 
                 loggingChannel?.createMessage {
                     embed {
+                        val submitter =
+                            kord.getUser(Snowflake(replyRecord.authorId))
+                                ?.asMemberOrNull(Snowflake(replyRecord.guildId))
+
                         ConfessionEmbedFactory
                             .buildReplyEmbed(
                                 confessionId = confession.id,
                                 content = content,
-                                authorId = confession.authorId,
+                                authorId = replyRecord.authorId,
                                 titleText = "Pending Anonymous Reply (#${confession.id})",
-                                embedColor = resolveMemberColor(
-                                    guildId = confession.guildId,
-                                    authorId = confession.authorId
-                                )
+                                embedColor = submitter?.displayColor()
                             )
                             .invoke(this)
 
                         field {
                             name = "Replying To"
-                            value =
-                                confession.content
-                                    .take(1024)
+                            value = replyingTo(confession)
+                        }
+
+                        submitter?.let {
+                            field {
+                                name = "Submitted By"
+                                value = it.stableEmojiIdentity()
+                                inline = true
+                            }
                         }
 
                         footer {
@@ -1486,6 +1948,12 @@ class EventRegistrar(
                             label = "Reject Reply"
                         }
                     }
+                }?.also { card ->
+                    confessionService.markPendingReview(
+                        confessionId = replyRecord.id,
+                        channelId = card.channelId.value.toLong(),
+                        messageId = card.id.value.toLong()
+                    )
                 }
             }
 
@@ -1578,6 +2046,90 @@ class EventRegistrar(
                 interaction.respondEphemeral {
                     content =
                         "Current channel configured as the confession channel."
+                }
+            }
+
+            "addchannel" -> {
+                val channelId =
+                    interaction.channelId.value.toLong()
+
+                val defaultChannelId =
+                    guildConfigService.getSettings(guildId)
+                        ?.confessionChannelId
+
+                val message =
+                    when {
+                        defaultChannelId == null || destinations.channelOrNull(defaultChannelId) == null ->
+                            "Set the default confession channel first with `/config channel`."
+
+                        guildConfigService.addConfessionChannel(guildId, channelId) ->
+                            "Current channel added as a confession channel."
+
+                        else ->
+                            "This channel is already a confession channel."
+                    }
+
+                interaction.respondEphemeral {
+                    content = message
+                }
+            }
+
+            "removechannel" -> {
+                val requested =
+                    interaction.command.strings["channel"]
+
+                val channelId =
+                    if (requested == null) {
+                        interaction.channelId.value.toLong()
+                    } else {
+                        requested.toLongOrNull()
+                    }
+
+                val message =
+                    when {
+                        channelId == null ->
+                            "Pick a channel from the suggestions."
+
+                        guildConfigService.removeConfessionChannel(guildId, channelId) ->
+                            "<#$channelId> is no longer a confession channel."
+
+                        channelId == guildConfigService.getSettings(guildId)?.confessionChannelId ->
+                            "<#$channelId> is the default channel. Run `/config channel` in another channel to change it."
+
+                        else ->
+                            "<#$channelId> is not a confession channel."
+                    }
+
+                interaction.respondEphemeral {
+                    content = message
+                }
+            }
+
+            "listchannels" -> {
+                val settings =
+                    guildConfigService.getSettings(guildId)
+
+                val visible =
+                    settings?.let { destinations.channelChoices(it) }
+                        .orEmpty()
+                        .map { it.id }
+                        .toSet()
+
+                interaction.respondEphemeral {
+                    content =
+                        if (settings == null) {
+                            "No confession channel configured."
+                        } else {
+                            settings.confessionChannelIds.joinToString(
+                                prefix = "Confession channels:\n",
+                                separator = "\n"
+                            ) {
+                                val role = if (it == settings.confessionChannelId) " (default)" else ""
+                                val problem = if (it in visible) "" else " - unavailable: deleted, or the bot cannot view it"
+
+                                "<#$it>$role$problem"
+                            }
+                        }
                 }
             }
 
@@ -1676,6 +2228,37 @@ class EventRegistrar(
         }
     }
 
+
+    private suspend fun EmbedBuilder.publicCodename(
+        submission: dev.shalaga44.models.Confession
+    ) {
+        if (submission.hideCodename) {
+            return
+        }
+
+        val member =
+            kord.getUser(Snowflake(submission.authorId))
+                ?.asMemberOrNull(Snowflake(submission.guildId))
+                ?: return
+
+        field {
+            name = "Submitted By"
+            value = member.stableEmojiIdentity()
+        }
+    }
+
+    private fun replyingTo(
+        parent: dev.shalaga44.models.Confession
+    ): String {
+        val link =
+            if (parent.messageId > 0) {
+                "\n[Jump to message](https://discord.com/channels/${parent.guildId}/${parent.channelId}/${parent.messageId})"
+            } else {
+                ""
+            }
+
+        return parent.content.take(1024 - link.length) + link
+    }
 
     private suspend fun ensureReplyThread(
         confession: dev.shalaga44.models.Confession
